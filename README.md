@@ -4,7 +4,9 @@ Scott Lithgow, KN3A · Ham2K HaLo dashboard · 0.9.11 release candidate
 
 Control an IC-7300 MK2, original IC-7300 or IC-705 alongside a live spectrum and waterfall. Adapted from Sebastian Delmont’s [KI2D Radio Panel](https://github.com/ham2k/extensions/tree/main/extensions/dashboard/ki2d-radio-panel) and [Ham2K Band Scope](https://github.com/ham2k/extensions/tree/main/extensions/dashboard/ham2k-band-scope).
 
-Install the built .h2kext in HaLo and add KN3A Icom Radio + Band Scope to a dashboard. Requires API 34, radio write access and raw radio access for Icom CI-V commands. Start with Automatic for the logging radio. For a renamed radio, select the receiver and appropriate S-meter fallback. Each placement uses one receiver.
+[Download kn3a-radio-cw-0.9.11.h2kext](kn3a-radio-cw-0.9.11.h2kext?raw=true)
+
+Install the downloaded .h2kext in HaLo and add KN3A Icom Radio + Band Scope to a dashboard. Requires API 34, radio write access and raw radio access for Icom CI-V commands. Start with Automatic for the logging radio. For a renamed radio, select the receiver and appropriate S-meter fallback. Each placement uses one receiver.
 
 ## Operating the panel
 - Follow the logging radio automatically or select a receiver manually. There’s an S-meter fallback for renamed radios. Tune from the frequency display, adjust mode, power and passband, and operate tuner and antenna controls where supported. The curved meters show received signal, transmit power and SWR. You can switch between S-units and estimated dBm.

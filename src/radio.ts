@@ -1,0 +1,897 @@
+// Copyright ©️ 2026 Sebastian Delmont <sd@ham2k.com>
+// SPDX-License-Identifier: MPL-2.0
+import type { JSONValue, PanelHook, PanelRadioState, PanelRadioSet, PanelRadioResult, PanelRadioSpectrumSet, PanelEnvironment, PanelSceneSpectrumLayer, SvgScene, SvgSceneLayer } from '@ham2k/extension-sdk'
+import { entityForCall, regionAndCountryForDxccCode } from '@ham2k/extension-sdk'
+import { bandForFrequency } from '@ham2k/lib-operation-data'
+import { bandEdges, bandPlan, planLayers, type PlanInk, type Where } from './band-plan.ts'
+import { direct,width as readWidth } from './width.ts'
+import {lcd,styles} from "./readout.ts"
+import { bands,bandOf,makeBands } from './bands.ts'
+import { makeGain } from './gain.ts'
+import { makeMeter, model } from './meter.ts'
+type RadioHost = {
+  setRadioConnection?(args: { id: string; selection?: string; connected: boolean }): Promise<PanelRadioResult>; listRadios?(): Promise<PanelRadioState[]>
+  readRadio(id?: string): Promise<PanelRadioState | null>; setRadio(args: PanelRadioSet): Promise<PanelRadioResult>; setRadioSpectrum?(args: PanelRadioSpectrumSet): Promise<PanelRadioResult>
+  kvGet?(key: string): Promise<JSONValue | null>; kvSet?(key: string, value: JSONValue): Promise<void>
+}
+const en = {
+  connect: 'Connect', disconnect: 'Disconnect', mode: 'Mode', radio: 'Radio', automatic: 'Automatic (logging radio)', meterScale: 'Switch signal scale between dBm and S-units', powerAdjust: 'Adjust power', antenna: 'Antenna', rxAntenna: 'Receive antenna', txAntenna: 'Transmit antenna', filter: 'Receive filter: shift and width', filterLow: 'Receive filter low edge', filterHigh: 'Receive filter high edge',
+  display: 'Display', both: 'Panadapter and waterfall', panOnly: 'Panadapter only', waterfallOnly: 'Waterfall only', off: 'Off',
+  traceColors: 'Spectrum colors', primary: 'Primary', secondary: 'Secondary', tertiary: 'Tertiary', colors: 'Waterfall colors', theme: 'Theme', classic: 'Classic', gray: 'Gray', heat: 'Heat', tune: 'Tune frequency', panadapter: 'Panadapter', tuner: 'Antenna tuner', atu: 'ATU', bypass: 'BYPASS', bypassShort: 'BYP', tuning: 'TUNING', tuneFailed: 'ATU FAIL', tuneFailedShort: 'FAIL', startTune: 'Start a tune', tuneButton: 'TUNE', tuneShort: 'T',
+  title: 'KN3A Radio + CW Filters', description: 'Live CAT readout, meters and panadapter',
+  none: 'Select a local radio in Station Configuration', disconnected: 'Disconnected', connecting: 'Connecting',
+  connected: 'Connected', stale: 'No current radio data', error: 'Radio error', disconnecting: 'Disconnecting',
+  unavailable: 'Radio API unavailable', changed: 'The selected radio changed. Try again.',
+  transmitting: 'Tuning is unavailable while transmitting.', invalid: 'Unsupported radio command.',
+  rejected: 'Radio is not connected or its readings are stale.', awaiting: 'Awaiting radio confirmation', unconfirmed: 'Radio has not confirmed the requested tune',
+}
+const es: typeof en = {
+  connect: 'Conectar', disconnect: 'Desconectar', mode: 'Modo', radio: 'Radio', automatic: 'Automática (radio del registro)', meterScale: 'Cambiar la escala de señal entre dBm y unidades S', powerAdjust: 'Ajustar potencia', antenna: 'Antena', rxAntenna: 'Antena de recepción', txAntenna: 'Antena de transmisión', filter: 'Filtro de recepción: desplazamiento y ancho', filterLow: 'Borde inferior del filtro', filterHigh: 'Borde superior del filtro',
+  display: 'Pantalla', both: 'Panorámico y cascada', panOnly: 'Solo panorámico', waterfallOnly: 'Solo cascada', off: 'Apagada',
+  traceColors: 'Colores del espectro', primary: 'Primario', secondary: 'Secundario', tertiary: 'Terciario', colors: 'Colores de la cascada', theme: 'Tema', classic: 'Clásicos', gray: 'Grises', heat: 'Calor', tune: 'Sintonizar frecuencia', panadapter: 'Panorámico', tuner: 'Acoplador de antena', atu: 'ATU', bypass: 'BYPASS', bypassShort: 'BYP', tuning: 'AFINANDO', tuneFailed: 'ATU FALLO', tuneFailedShort: 'FALLO', startTune: 'Iniciar el afinado', tuneButton: 'AFINAR', tuneShort: 'T',
+  title: 'KN3A Radio + CW Filters', description: 'Lecturas CAT, medidores y panorámico',
+  none: 'Selecciona una radio local en Configuración de estación', disconnected: 'Desconectada', connecting: 'Conectando',
+  connected: 'Conectada', stale: 'Sin datos actuales de la radio', error: 'Error de radio', disconnecting: 'Desconectando',
+  unavailable: 'API de radio no disponible', changed: 'Cambió la radio seleccionada. Inténtalo de nuevo.',
+  transmitting: 'No se puede sintonizar durante la transmisión.', invalid: 'Comando de radio no compatible.',
+  rejected: 'La radio está desconectada o sus datos no son actuales.', awaiting: 'Esperando confirmación de la radio', unconfirmed: 'La radio no confirmó la sintonía solicitada',
+}
+const words = (locale?: string) => locale?.startsWith('es') ? es : en
+const modes = ['LSB', 'USB', 'CW', 'AM', 'FM'] as const
+type MeterScale = 'dbm' | 's'
+/** The panafall's settings, as the panel's form stores them. */
+type Spectrum = { display: 'both' | 'pan' | 'waterfall' | 'off'; trace: 'primary' | 'secondary' | 'tertiary'; colors: 'theme' | 'classic' | 'gray' | 'heat' }
+/** The waterfall's rows a second until the operator drags its level strip. */
+const defaultWaterfallRows = 4
+function spectrumConfig(config: Record<string, unknown>): Spectrum {
+  const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback: T) => allowed.includes(value as T) ? value as T : fallback
+  return {
+    display: pick(config.display, ['both', 'pan', 'waterfall', 'off'] as const, 'both'),
+    trace: pick(config.trace, ['primary', 'secondary', 'tertiary'] as const, 'primary'),
+    colors: pick(config.colors, ['theme', 'classic', 'gray', 'heat'] as const, 'theme'),
+  }
+}
+/** Each kind of mode keeps its own panadapter width, zoomed to by dragging the scale. */
+type PanCategory = 'cw' | 'phone' | 'digital'
+const panCategory = (mode?: string | null): PanCategory =>
+  mode === 'CW' || mode === 'CW-R' ? 'cw' : ['USB', 'LSB', 'AM', 'FM'].includes(mode ?? '') ? 'phone' : 'digital'
+const defaultPanWidths: Record<PanCategory, number> = { cw: 50000, phone: 75000, digital: 30000 }
+/** What the operator dragged on the panafall: the split between panadapter and waterfall, and the level strip's floor, range and rows a second. */
+type ScopeView = { split?: number; floor?: number; range?: number; rows?: number }
+/** How the operator has the face arranged, as opposed to what the radio reports. */
+function presetsFor(mode=''):number[]{
+ switch(mode.toUpperCase()){
+  case 'CW':case 'CW-R':case 'CWR':return [150,200,250,500]
+  case 'USB':case 'LSB':case 'SSB':return [2100,2400,2700,3000]
+  case 'DATA-USB':case 'DATA-LSB':case 'USB-D':case 'LSB-D':case 'DIGU':case 'DIGL':case 'FT8':case 'FT4':return [2400,2600,2800,3000]
+  case 'RTTY':case 'RTTY-R':case 'RTTYR':return [250,350,500,1000]
+  case 'AM':return [3000,5000,7000,9000]
+  default:return []
+ }
+}
+const buttons = [
+ ['bw','bandwidth presets','anchos de banda'],
+ ['amp','P.AMP','P.AMP'],['att','ATT','ATT'],['nb','NB','NB'],['nr','NR','NR']
+]
+function hiddenButtons(config:Record<string,unknown>){
+ return buttons.filter(([key])=>config['show_'+key]===false).map(([key])=>'kn3a-'+key)
+}
+type View = ScopeView & { readout?:string; wideRow?:boolean; bandButtons?:boolean; directWidth?:boolean; ifHz?:number; hidden?:string[]; gain?:{single:boolean,amp?:number,att?:number,nb?:number,nr?:number}; showSwr?: boolean; meterReading?: Awaited<ReturnType<ReturnType<typeof makeMeter>>>; longSwrHold?: boolean; radio?: string; spectrum?: Spectrum; panWidthHz?: number; meterScale?: MeterScale; where?: Where }
+/** Above this an SWR reads as a warning. */
+const swrWarning = 1.8
+const swrHoldMillis = 3000
+/** A bad match stays up longer, so it is not missed. */
+const swrHighHoldMillis = 10000, swrHigh = 2.0
+
+/**
+ * Each mode's usual receive passband, in Hz from the tuned frequency — shown, dimmed, for a radio that
+ * does not report its own filter.
+ */
+const passbands: Record<string, [number, number]> = {
+  USB: [100, 2800], LSB: [-2800, -100], CW: [-250, 250], AM: [-3000, 3000], FM: [-5000, 5000],
+  'DATA-USB': [0, 3000], 'DATA-LSB': [-3000, 0], RTTY: [-250, 250],
+}
+
+/** The common widths a click on the passband box offers, by mode. */
+const filterWidths: Record<string, number[]> = {
+  USB: [1800, 2100, 2400, 2700, 2900, 3300], LSB: [1800, 2100, 2400, 2700, 2900, 3300],
+  CW: [50, 100, 250, 500, 1000], RTTY: [250, 500, 1000], AM: [5000, 6000, 8000, 10000], FM: [8000, 10000, 12000],
+  'DATA-USB': [1500, 2400, 3000, 3600], 'DATA-LSB': [1500, 2400, 3000, 3600],
+}
+
+/**
+ * [current] at [width]: sidebands keep the edge nearest the carrier, where the voice starts, as
+ * SmartSDR's presets do; everything else keeps its centre.
+ */
+function widened([low, high]: [number, number], width: number): [number, number] {
+  if (low >= 0) return [low, low + width]
+  if (high <= 0) return [high - width, high]
+  const centre = Math.round((low + high) / 2)
+  return [centre - Math.round(width / 2), centre + Math.round(width / 2)]
+}
+
+/** `2700` as `2.7K`, `250` as is — the preset menu's labels. */
+const hz = (v: number) => v >= 1000 ? `${Number((v / 1000).toFixed(1))}K` : `${v}`
+
+/**
+ * The power menu's steps, by the radio's maximum: those listed for the first maximum at or above it,
+ * ending at the radio's own — a 15 W radio gets the 20 W radio's steps under 15, then 15.
+ */
+const powerTiers: [number, number[]][] = [
+  [5, [1, 2, 3, 4, 5]],
+  [10, [1, 2, 5, 7, 8, 10]],
+  [20, [1, 5, 10, 15, 18, 20]],
+  [100, [1, 5, 20, 50, 80, 90, 100]],
+  [200, [1, 5, 20, 75, 100, 150, 200]],
+  [600, [1, 5, 20, 100, 200, 400, 600]],
+  [1500, [1, 5, 50, 100, 400, 800, 1200, 1500]],
+]
+export function powerSteps(maxWatts: number) {
+  const [, steps] = powerTiers.find(([most]) => most >= maxWatts) ?? powerTiers[powerTiers.length - 1]
+  return [...steps.filter(watts => watts < maxWatts), maxWatts]
+}
+
+/** A port's name as it fits a pill beside `RX:`: `ANT1` as `A1`, `RX_A` as `RA`, `XVTA` as `XA`. */
+const shortPort = (port: string | null) => !port ? '—' : port.replace(/^ANT(\d)$/, 'A$1').replace(/^RX_?([A-Z])$/, 'R$1').replace(/^XVT([A-Z])$/, 'X$1')
+
+/** The scene values the passband box's labels and knobs are bound to. */
+const passbandValues = ([low, high]: [number, number]) => ({ pbLow: low, pbHigh: high, pbCentre: Math.round((low + high) / 2), pbWidth: high - low })
+
+
+/**
+ * [a] and [b], `#rrggbb` or `#aarrggbb`, mixed [t] of the way to [b] — a translucent colour made
+ * opaque over its background. Either's own alpha is left out.
+ */
+function mix(a: string, b: string, t: number) {
+  const channel = (hex: string, i: number) => parseInt(hex.slice(-6).slice(i * 2, i * 2 + 2), 16)
+  return '#' + [0, 1, 2].map(i => Math.round(channel(a, i) * (1 - t) + channel(b, i) * t).toString(16).padStart(2, '0')).join('')
+}
+/** [color], `#rrggbb` or `#aarrggbb`, at [opacity] of its own alpha, as the scene's `#aarrggbb`. */
+export function alpha(color: string, opacity: number) {
+  const own = color.length === 9 ? parseInt(color.slice(1, 3), 16) / 255 : 1
+  return '#' + Math.round(Math.min(1, Math.max(0, opacity * own)) * 255).toString(16).padStart(2, '0') + color.slice(-6)
+}
+/**
+ * The waterfall in the theme: from the panafall's background through its primary colour, the loudest
+ * toward its ink. The lowest two stay close to the background: the noise sits there, and a colour it
+ * reached would speckle the whole picture.
+ */
+const themeWaterfall = (c: PanelEnvironment['colors']) => [c.surfaceContainer, mix(c.surfaceContainer, c.primary, .12), mix(c.surfaceContainer, c.primary, .4),
+  mix(c.surfaceContainer, c.primary, .75), c.primary, mix(c.primary, c.onSurface, .5), c.onSurface]
+export function createRadioPanel(host: RadioHost): PanelHook {
+  const changeBand=makeBands(host), sample=makeMeter(host), gain=makeGain(host)
+  const placements = new Map<string, {
+    id: string | null; selection?: string; requested?: number; mode?: string; sent?: number
+    /** The scope span last asked of the radio for the panadapter's width: asked once per change. */
+    spanAsked?: number
+    /**
+     * A zoom ended, and the app fitted the scope to where it left the window, off the dial and for the
+     * radio's other displays too: whatever span the new width calls for is taken as asked, not narrowed
+     * back over the app's.
+     */
+    zoomed?: boolean
+    panCategory?: PanCategory
+    /** The filter the box's knobs move from: as last rendered, then as last asked for while scrolling. */
+    passband?: [number, number]
+    passbandSent?: number
+  }>()
+  // Outside `placements`, which is reset whenever the radio changes: these are the operator's choices, not the radio's.
+  const views = new Map<string, ScopeView & { showSwr?: boolean; meterScale?: MeterScale; panWidths?: Partial<Record<PanCategory, number>> }>()
+  const view = (key: string) => views.get(key) ?? views.set(key, {}).get(key)!
+  // The scale, the zoom and what was dragged on the panafall are kept per placement across restarts.
+  // Read once, the first time a placement renders.
+  const stored = (key: string) => `view:${key}`
+  async function restore(key: string) {
+    if (views.has(key)) return
+    const saved = await host.kvGet?.(stored(key)).catch(() => null)
+    const v = view(key)
+    if (saved && typeof saved === 'object') {
+      const { meterScale, panWidths, split, floor, range, rows } = saved as Record<string, unknown>
+      if (meterScale === 'dbm' || meterScale === 's') v.meterScale = meterScale
+      if (panWidths && typeof panWidths === 'object') {
+        v.panWidths = Object.fromEntries(Object.entries(panWidths).filter(([category, hz]) => category in defaultPanWidths && typeof hz === 'number' && hz > 0))
+      }
+      const number = (n: unknown) => typeof n === 'number' && Number.isFinite(n) ? n : undefined
+      Object.assign(v, JSON.parse(JSON.stringify({ split: number(split), floor: number(floor), range: number(range), rows: number(rows) })))
+    }
+  }
+  function persist(key: string) {
+    const { meterScale, panWidths, split, floor, range, rows } = view(key)
+    host.kvSet?.(stored(key), JSON.parse(JSON.stringify({ meterScale, panWidths, split, floor, range, rows })) as JSONValue).catch(() => {})
+  }
+  return {
+    async getPanels(_args, ctx) {
+      const t = words(ctx.locale)
+      const radios = await host.listRadios?.() ?? []
+      return [{ key: 'front-face', title: t.title, description: t.description, icon: 'radio-handheld', multiple: true, on: ['tick:1', 'radio'], form: [
+        { type: 'field', fieldType: 'select', key: 'radio', label: t.radio, value: 'auto', options: [
+          { value: 'auto', label: t.automatic }, ...radios.filter(r => r.id).map(r => ({ value: r.id!, label: r.name ?? r.id! })),
+        ] },
+        { type: 'field', fieldType: 'select', key: 'meterModel', label: 'S-meter fallback for renamed radio', value: 'auto', options: [
+          {value:'auto',label:'Auto (recommended)'}, {value:'original',label:'IC-7300 (original)'},
+          {value:'mk2',label:'IC-7300MK2'}, {value:'portable',label:'IC-705'},
+        ] },
+        {type:'field',fieldType:'select',key:'readout',label:'Frequency display style',value:'original',options:styles},
+        {type:'field',fieldType:'checkbox',key:'bandButtons',label:'Show HF band buttons',value:true},
+        ...buttons.map(([key,en,es])=>({type:'field' as const,fieldType:'checkbox' as const,key:'show_'+key,
+          label:t===words('es')?'Mostrar '+es:'Show '+en,value:true})),
+        { type: 'field', fieldType: 'select', key: 'display', label: t.display, value: 'both', options: [
+          { value: 'both', label: t.both }, { value: 'pan', label: t.panOnly }, { value: 'waterfall', label: t.waterfallOnly }, { value: 'off', label: t.off },
+        ] },
+        { type: 'field', fieldType: 'select', key: 'trace', label: t.traceColors, value: 'primary', options: [
+          { value: 'primary', label: t.primary }, { value: 'secondary', label: t.secondary }, { value: 'tertiary', label: t.tertiary },
+        ] },
+        { type: 'field', fieldType: 'select', key: 'colors', label: t.colors, value: 'theme', options: [
+          { value: 'theme', label: t.theme }, { value: 'classic', label: t.classic }, { value: 'gray', label: t.gray }, { value: 'heat', label: t.heat },
+        ] },
+      ] } ]
+    },
+    async render(args, ctx) {
+      const t = words(args.environment?.locale ?? ctx.locale)
+      if (!args.environment || !args.clock) return { kind: 'markdown', content: t.unavailable }
+      const selection = typeof args.config.radio === 'string' && args.config.radio !== 'auto' ? args.config.radio : undefined
+      const current = await host.readRadio(selection)
+      const fallback=selection ? args.config.meterModel : undefined
+      const r=current && model(current.name??'',fallback)==='portable'
+        ? {...current,maxWatts:current.maxWatts && current.maxWatts>0 ? Math.min(10,current.maxWatts) : 10} : current
+      const key = args.instanceId ?? 'default'
+      await restore(key)
+      let p = placements.get(key)
+      if (!p || p.id !== r?.id || p.selection !== selection) {
+        p = { id: r?.id ?? null, selection }; placements.set(key, p)
+        if (placements.size > 64) placements.delete(placements.keys().next().value!)
+      }
+      if (p.requested !== undefined && r?.frequencyHz === p.requested) delete p.requested
+      // A dial's last step is not where the radio stays when Smart VFO Snap rounds it: once the dial
+      // has been still a moment, the readout follows the radio again.
+      if (p.requested !== undefined && args.clock.realNowMillis - (p.sent ?? 0) > 1500) delete p.requested
+      if (p.mode !== undefined && r?.mode === p.mode) delete p.mode
+      // Mid-scroll the radio's report lags what was asked: the knobs keep moving from the request.
+      if (args.clock.realNowMillis - (p.passbandSent ?? 0) > 1500) p.passband = r?.passband ? [r.passband.lowHz, r.passband.highHz] : undefined
+      // The panadapter's width: the scope set to the narrowest span covering it, the display cropped to it.
+      // Where the app sizes the scope itself to every display's width (`autoSpan`, extension API 12),
+      // the crop alone says it: asking too would fight the other displays.
+      const category = panCategory(r?.mode), panWidthHz = view(key).panWidths?.[category] ?? defaultPanWidths[category]
+      p.panCategory = category
+      const spans = r?.spectrum?.spansHz ?? [], autoSpan = r?.spectrum?.autoSpan === true
+      const span = spans.find(s => s * 2 >= panWidthHz) ?? spans[spans.length - 1]
+      if (p.zoomed) { p.spanAsked = span; delete p.zoomed }
+      if (!args.config.combined && span !== undefined && span !== p.spanAsked && !autoSpan && r?.id && r.spectrum && host.setRadioSpectrum) {
+        const result = await host.setRadioSpectrum({ id: r.id, ...(selection ? { selection } : {}), spanHz: span })
+        if (result.accepted) p.spanAsked = span
+      }
+      // A bad match's longer hold: the host times the SWR shown, but only here is it known to keep the dBm away.
+      const last = r?.lastTransmission
+      const longSwrHold = last?.swrAverage != null && last.swrAverage > swrHigh && args.clock.realNowMillis - last.endedAtMillis < swrHighHoldMillis
+      const waiting = p.requested !== undefined || p.mode !== undefined
+      const pending = waiting ? ((args.clock.realNowMillis - (p.sent ?? 0)) > 5000 ? t.unconfirmed : t.awaiting) : ''
+      // The band plan where the operation's station is. With no station, or a call that names no country,
+      // the library's plan mixes every region's, and an edge of one lands inside another's band: the
+      // widest edges alone then.
+      const station = typeof args.operation?.stationCall === 'string' ? args.operation.stationCall.trim().toUpperCase() : ''
+      const found = station ? regionAndCountryForDxccCode(entityForCall(station).dxccCode) : {}
+      const where = found.ituRegion != null || found.countryCode ? found : undefined
+      return { kind: 'svgScene', title: r?.name?.trim() || t.title, scene: radioDocument(args.environment, r, p.requested, pending, {
+        ...view(key), readout:String(args.config.readout??'original'), wideRow:args.config.wideRow===true, bandButtons:args.config.bandButtons!==false, directWidth:!!direct(r,fallback), ifHz:await readWidth(host,r,selection,fallback), hidden:hiddenButtons(args.config), meterReading: view(key).showSwr ? undefined : await sample(r,selection,fallback), gain:await gain(r,selection,fallback), radio: selection, spectrum: spectrumConfig(args.config), panWidthHz, longSwrHold, where,
+      }) }
+    },
+    async onEvent(args, ctx) {
+      const t = words(args.environment?.locale ?? ctx.locale), key = args.instanceId ?? 'default', p = placements.get(key)
+      const event = args.event
+      // The app tunes, pans and zooms the panafall itself, and tells where a zoom, a split or a level
+      // drag ended, to be kept. A pan is not: the radio will have moved by the time it is drawn again.
+      // 0 is a double click, on the scale or the level strip: the default width, or levels, back.
+      if (event.controlId === 'panadapter' && event.gesture) {
+        const v = view(key), value = event.value
+        if (typeof value !== 'number' || !Number.isFinite(value)) return { values: {} as Record<string, number> }
+        const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n))
+        if (event.gesture === 'zoom') {
+          const widths = v.panWidths ??= {}, category = p?.panCategory ?? 'phone'
+          if (value > 0) widths[category] = Math.round(value)
+          else delete widths[category]
+          if (p && event.phase === 'commit') p.zoomed = true
+        } else if (event.gesture === 'split') v.split = clamp(value, .1, .9)
+        else if (event.gesture === 'floor') { if (value !== 0) v.floor = clamp(value, -200, 200); else delete v.floor }
+        else if (event.gesture === 'range') { if (value > 0) v.range = clamp(value, 1, 200); else delete v.range }
+        else if (event.gesture === 'speed') { if (value > 0) v.rows = clamp(value, .1, 60); else delete v.rows }
+        if (event.phase === 'commit') persist(key)
+        return { values: {} as Record<string, number> }
+      }
+      if (event.controlId === 'kn3a-meter' && event.phase === 'activate') {
+        view(key).showSwr = !view(key).showSwr
+        return { values: {} as Record<string, number> }
+      }
+      if ((event.controlId === 'meter-scale' || event.controlId === 'meter-scale-axis') && event.phase === 'activate') {
+        view(key).meterScale = view(key).meterScale === 'dbm' ? 's' : 'dbm'
+        persist(key)
+        return { values: {} as Record<string, number> }
+      }
+      if (!p?.id) throw new Error(t.rejected)
+      const selection = typeof args.config.radio === 'string' && args.config.radio !== 'auto' ? args.config.radio : undefined
+      if (selection !== p.selection) throw new Error(t.changed)
+      if(event.controlId.startsWith('hf-band-')){
+        const band=Number(event.controlId.slice(8))
+        if(event.phase==='activate'&&args.config.bandButtons!==false&&event.action==='hf-'+band+':'+encodeURIComponent(p.id))
+          await changeBand(p.id,selection,band)
+        return {values:{} as Record<string,number>}
+      }
+      if(event.phase==='activate' && (event.controlId==='kn3a-amp'||event.controlId==='kn3a-att'||event.controlId==='kn3a-nb'||event.controlId==='kn3a-nr')){
+        const now=await host.readRadio(selection)
+        if(now?.id!==p.id||!now.canTune||now.transmitting)throw new Error(t.changed)
+        await gain(now,selection,selection?args.config.meterModel:undefined,event.controlId)
+        return {values:{} as Record<string,number>}
+      }
+      if (event.controlId === 'connection' && event.phase === 'activate' && ['connect', 'disconnect'].includes(event.action)) {
+        if (!host.setRadioConnection) throw new Error(t.unavailable)
+        const result = await host.setRadioConnection({ id: p.id, ...(selection ? { selection } : {}), connected: event.action === 'connect' })
+        if (!result.accepted) throw new Error(result.reason === 'changed' ? t.changed : t.rejected)
+        delete p.requested; delete p.mode
+        return { values: {} as Record<string, number> }
+      }
+      if(event.controlId.startsWith('passband-kn3a-')){
+        const now=await host.readRadio(p.selection)
+        if(!now || now.id!==p.id || !now.canTune || now.status!=='connected' || now.stale || now.problem || now.transmitting || !presetsFor(now.mode).includes(Number(event.action?.slice(6))) || args.config.show_bw===false) return {values:{}}
+        if(!now.passband){
+          const target=Number(event.action.slice(6))
+          if(event.phase==='activate'&&event.controlId==='passband-kn3a-'+target&&event.action==='width-'+target){
+            await readWidth(host,now,selection,selection?args.config.meterModel:undefined,target)
+          }
+          return {values:{}}
+        }
+        p.passband=[now.passband.lowHz,now.passband.highHz]
+      }
+      let command: PanelRadioSet
+      if (event.controlId.startsWith('passband-') && event.phase === 'activate' && event.action.startsWith('width-') && p.passband) {
+        const next = widened(p.passband, Number(event.action.slice(6)))
+        p.passband = next
+        p.passbandSent = args.clock?.realNowMillis ?? 0
+        command = { id: p.id, passband: { lowHz: next[0], highHz: next[1] } }
+      } else if (event.controlId.startsWith('passband-') && ['change', 'commit'].includes(event.phase) && Number.isFinite(event.value) && p.passband) {
+        // Each knob moves one thing and keeps the rest: an edge, the centre (keeping the width), or
+        // the width (keeping the centre).
+        const [low, high] = p.passband, v = Math.round(event.value!), centre = (low + high) / 2, width = high - low
+        const next: [number, number] = event.action === 'pb-low' ? [v, high]
+          : event.action === 'pb-high' ? [low, v]
+          : event.action === 'pb-shift' ? [Math.round(v - width / 2), Math.round(v + width / 2)]
+          : [Math.round(centre - v / 2), Math.round(centre + v / 2)]
+        if (next[1] - next[0] < 50) return { values: passbandValues(p.passband) }
+        p.passband = next
+        p.passbandSent = args.clock?.realNowMillis ?? 0
+        command = { id: p.id, passband: { lowHz: next[0], highHz: next[1] } }
+      } else if (event.controlId === 'panadapter' && event.phase === 'commit' && Number.isFinite(event.value)) {
+        // A click the app could not tune itself, without the radio to command: asked of the host, whose refusal says why.
+        command = { id: p.id, frequencyHz: Math.round(event.value!) }
+      } else if (event.controlId === 'frequency-knob' && event.action === 'tune' && ['change', 'commit'].includes(event.phase) && Number.isFinite(event.value)) {
+        command = { id: p.id, frequencyHz: Math.round(event.value! * 1000), dial: true }
+      } else if (event.controlId.startsWith('antenna') && event.phase === 'activate' && /^ant-(rx|tx):/.test(event.action)) {
+        const port = event.action.slice(7)
+        command = { id: p.id, antenna: event.action.startsWith('ant-rx:') ? { rx: port } : { tx: port } }
+      } else if (event.controlId === 'atu-pill' && event.phase === 'activate' && ['tuner-inline', 'tuner-bypass'].includes(event.action)) {
+        command = { id: p.id, tunerInline: event.action === 'tuner-inline' }
+      } else if (event.controlId === 'tune-pill' && event.phase === 'activate' && event.action === 'start-tune') {
+        command = { id: p.id, startTune: true }
+      } else if (event.controlId === 'power-pill' && event.phase === 'activate' && event.action.startsWith('watts-') && Number.isFinite(Number(event.action.slice(6)))) {
+        command = { id: p.id, powerWatts: Number(event.action.slice(6)) }
+      } else if (event.controlId === 'mode' && event.phase === 'activate' && event.action.startsWith('mode-') && modes.includes(event.action.slice(5) as typeof modes[number])) {
+        command = { id: p.id, mode: event.action.slice(5) as typeof modes[number] }
+      } else throw new Error(t.invalid)
+      if (selection) command.selection = selection
+      const result = await host.setRadio(command)
+      if (!result.accepted) throw new Error(result.reason === 'changed' ? t.changed : result.reason === 'transmitting' ? t.transmitting : result.reason === 'invalid' ? t.invalid : t.rejected)
+      // The pill follows the radio's report, not the request; the box shows what was asked until the radio answers.
+      if (command.tunerInline !== undefined || command.startTune || command.antenna || command.powerWatts !== undefined) return { values: {} as Record<string, number> }
+      if (command.passband) return { values: passbandValues([command.passband.lowHz, command.passband.highHz]) }
+      p.requested = command.frequencyHz ?? p.requested
+      p.mode = command.mode ?? p.mode
+      p.sent = args.clock?.realNowMillis ?? 0
+      // Reported readouts only change on radio telemetry, never on acceptance.
+      return { values: { requested: (p.requested ?? result.state?.frequencyHz ?? 0) / 1000, pending: p.requested !== undefined ? 1 : 0 } }
+    },
+  }
+}
+
+export function radioDocument(e: PanelEnvironment, r: PanelRadioState | null, requestedHz?: number, pending = '', view: View = {}): SvgScene {
+  const t = words(e.locale), c = e.colors
+  const width = Math.max(1, Math.min(8192, e.width)), height = Math.max(1, Math.min(8192, e.height))
+  const left = e.safeInsets.left, top = e.safeInsets.top, w = width - left - e.safeInsets.right, h = height - top - e.safeInsets.bottom
+  const requested = (requestedHz ?? r?.frequencyHz ?? 0) / 1000
+  const live = r?.status === 'connected' && !r.stale && !r.problem, canTune = live && r.canTune && r.transmitting !== true
+  const maxWatts = r?.maxWatts ?? 100
+  const layers: SvgSceneLayer[] = [], scene: SvgScene = { version: 1, width, height, values: { reported: (r?.frequencyHz ?? 0) / 1000, requested, pending: requestedHz !== undefined ? 1 : 0, rf: r?.meters.powerOut ?? 0 }, layers, controls: [] }
+  if (w < 70 || h < 50) return scene
+  // The radio's live values (`scene.radio`), which the host updates as the radio reports them, with
+  // no render between: the frequency, the mode, and the meters below.
+  scene.radio = view.radio ? { node: view.radio } : {}
+  const label = e.typography.label, line = label.scaledFontSize * label.lineHeight + 4
+  function svg(id: string, x: number, y: number, sw: number, sh: number, art: string): SvgSceneLayer {
+    return { id, x, y, width: sw, height: sh, svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${sw} ${sh}">${art}</svg>` }
+  }
+  /** [value] is the text itself, or the scene value it is bound to. */
+  function text(id: string, value: string | { value: string }, x: number, y: number, tw: number, role: 'label' | 'display' | 'mono' = 'label', color = c.onSurface, align?: 'start' | 'center' | 'end') {
+    const s = e.typography[role], th = s.scaledFontSize * s.lineHeight + 4
+    if (tw < 1 || y + th > top + h) return
+    layers.push({ id, x, y, width: tw, height: th, text: { ...(typeof value === 'string' ? { literal: value } : value), size: s.fontSize, fontFamily: s.fontFamily ?? undefined, fontWeight: s.fontWeight, lineHeight: s.lineHeight, color, ...(align ? { align } : {}) } })
+  }
+  layers.push(svg('face', 0, 0, width, height, `<rect width="${width}" height="${height}" fill="${c.surface}"/>`))
+
+  // Top row: mode and power pills stacked on the left, the frequency with the meter under it, and a
+  // column on the right — the radio's name and the power button over the tuner's pill. Too narrow for
+  // all three, the pills and the passband box move to a row of their own above the panafall.
+  const pillWidth = 64, pillGap = 4, pillsHeight = line * 2 + pillGap, iconSize = 14, iconTarget = 28, numberWidth = 64
+  // Always the display size — a narrow pane clips the digits rather than shrinking them — in a field
+  // as wide as `14,000.000`, the digits right-aligned in it.
+  const base = e.typography.display, size = base.fontSize
+  const scaled = size * base.scaledFontSize / base.fontSize, digit = scaled * .62
+  const fieldWidth = (2 + .5 + 3 + .5 + 1.8) * digit
+  const compact = w < 12 + pillWidth + 12 + fieldWidth + 4 + 12 + pillWidth + 12
+  const iconX = left + w - 12 - iconSize
+  const columnX = left + w - 12 - Math.min(160, Math.max(pillWidth, w * .3))
+  const middleX = compact ? left + 12 : left + 12 + pillWidth + 12, middleWidth = columnX - 12 - middleX
+  // The frequency and the meter under it, centred in what the button groups leave.
+  const frequencyX = middleX + Math.max(0, (middleWidth - fieldWidth - 4) / 2)
+  const tuner = r?.tuner ?? null, atuX = left + w - 12 - pillWidth
+  const frequencyWidth = Math.max(1, fieldWidth + 4)
+  // Under the tuner, the radio's own antenna ports when it has more than one: one pill, or a receive
+  // and a transmit pill where the radio picks each on its own.
+  const antennas = r?.antennas && (r.antennas.rxPorts.length > 1 || r.antennas.txPorts.length > 1) ? r.antennas : null
+  const rightRows = 1 + (tuner ? 1 : 0) + (antennas ? (antennas.separate ? 2 : 1) : 0)
+  // Three columns, each from the top: mode, power and passband; frequency and meter; the power button,
+  // tuner and antennas. The panafall starts below the longest.
+  const rowY = top + 8
+  const leftBottom = rowY + pillsHeight + pillGap * 2 + 38, rightBottom = rowY + rightRows * (line + pillGap) - pillGap
+  const pill = (id: string, x: number, y: number, fill = '#193750', pw = pillWidth) => layers.push(svg(id, x, y, pw, line,
+    `<rect width="${pw}" height="${line}" rx="5" fill="${fill}"/>`))
+
+  // Mode over power.
+  function pills(y: number) {
+    const modeY = y, powerY = y + line + pillGap
+    pill('power-pill', left + 12, powerY)
+    text('power', r?.powerWatts == null ? '— W' : `${r.powerWatts} W`, left + 12, powerY, pillWidth, 'label', '#FFFFFF', 'center')
+    if (canTune) scene.controls!.push({ id: 'power-pill', label: t.powerAdjust, kind: 'button', x: left + 12, y: powerY, width: pillWidth, height: line,
+      menu: powerSteps(maxWatts).map(watts => ({ label: `${watts} W`, event: `watts-${watts}` })) })
+    pill('mode-pill', left + 12, modeY)
+    // Once the radio has named a mode, its live one, which changes before any render could show it.
+    text('mode', r?.mode ? { value: 'radio.mode' } : '—', left + 12, modeY, pillWidth, 'label', '#FFFFFF', 'center')
+    if (canTune) scene.controls!.push({ id: 'mode', label: t.mode, kind: 'button', x: left + 12, y: modeY, width: pillWidth, height: line,
+      menu: modes.map(mode => ({ label: mode, event: `mode-${mode}` })) })
+  }
+
+  // The name and the power button, over the tuner's pill. A long name runs left past the column,
+  // over whatever is beside it: drawn after it, on top.
+  function rightColumn(y: number, nameFromX: number) {
+    const on = r?.status === 'connected' || r?.status === 'connecting'
+    const iconY = y + (line - iconSize) / 2
+    text('radio-name', r?.name ?? '', nameFromX, y, Math.max(1, iconX - 8 - nameFromX), 'label', c.onSurfaceVariant, 'end')
+    layers.push(svg('connection-icon', iconX, iconY, iconSize, iconSize,
+      `<g transform="scale(${iconSize / 20})"><path d="M10 2v8M5 5a7 7 0 1 0 10 0" fill="none" stroke="${on ? c.onSurface : c.outline}" stroke-width="2" stroke-linecap="round"/></g>`))
+    if (r?.id && r.status !== 'disconnecting') scene.controls!.push({ id: 'connection', label: `${on ? t.disconnect : t.connect} ${r.name ?? t.radio}`, kind: 'button',
+      // The icon is small; the place to tap is not.
+      x: iconX - (iconTarget - iconSize) / 2, y: iconY - (iconTarget - iconSize) / 2, width: iconTarget, height: iconTarget, event: on ? 'disconnect' : 'connect' })
+    if (tuner) {
+      const atuY = y + line + pillGap
+      // A tune is a carrier on the air: red, like the transmit bar, while it lasts.
+      const tuning = tuner === 'tuning'
+      // A radio that tunes apart from its in-line switch gets a Tune pill beside it: a whole one where
+      // the column has room for two, otherwise a "T" sharing the one pill's width, the tuner's words
+      // shortened to fit.
+      const startable = r?.canStartTune === true
+      const roomy = columnX <= atuX - pillGap - pillWidth
+      const tuneWidth = !startable ? 0 : roomy ? pillWidth : Math.max(line, 24)
+      const atuLeft = !startable || roomy ? atuX : atuX + tuneWidth + pillGap, atuWidth = atuX + pillWidth - atuLeft
+      if (startable) {
+        const tuneX = roomy ? atuX - pillGap - pillWidth : atuX
+        pill('tune-pill', tuneX, atuY, tuning ? c.danger : '#193750', tuneWidth)
+        text('tune', roomy ? t.tuneButton : t.tuneShort, tuneX, atuY, tuneWidth, 'label', tuning ? c.onDanger : '#FFFFFF', 'center')
+        // Not again while one runs: the radio is already on the air with it.
+        if (canTune && !tuning) scene.controls!.push({ id: 'tune-pill', label: t.startTune, kind: 'button', x: tuneX, y: atuY, width: tuneWidth, height: line, event: 'start-tune' })
+      }
+      pill('atu-pill', atuLeft, atuY, tuning ? c.danger : tuner==='inline'?'#53DFCD':tuner==='failed'?'#FFB45A':'#193750', atuWidth)
+      const atuLabel = roomy || !startable
+        ? { inline: t.atu, bypassed: t.bypass, tuning: t.tuning, failed: t.tuneFailed }[tuner]
+        : { inline: t.atu, bypassed: t.bypassShort, tuning: t.atu, failed: t.tuneFailedShort }[tuner]
+      text('atu', atuLabel, atuLeft, atuY, atuWidth, 'label', tuning ? c.onDanger : tuner === 'bypassed' ? '#FFFFFF' : '#092432', 'center')
+      // In line takes the tuner out; anything else puts it back — on a Flex, by tuning.
+      if (canTune) scene.controls!.push({ id: 'atu-pill', label: t.tuner, kind: 'button', x: atuLeft, y: atuY, width: atuWidth, height: line,
+        event: tuner === 'inline' ? 'tuner-bypass' : 'tuner-inline' })
+    }
+    if (antennas) {
+      let antY = y + (tuner ? 2 : 1) * (line + pillGap)
+      const antennaPill = (id: string, shown: string, ports: string[], event: string, label: string) => {
+        pill(`${id}-pill`, atuX, antY)
+        text(id, shown, atuX, antY, pillWidth, 'label', '#FFFFFF', 'center')
+        if (canTune) scene.controls!.push({ id, label, kind: 'button', x: atuX, y: antY, width: pillWidth, height: line,
+          menu: ports.map(port => ({ label: port, event: `${event}${port}` })) })
+        antY += line + pillGap
+      }
+      if (antennas.separate) {
+        antennaPill('antenna-rx', `RX: ${shortPort(antennas.rx)}`, antennas.rxPorts, 'ant-rx:', t.rxAntenna)
+        antennaPill('antenna-tx', `TX: ${shortPort(antennas.tx)}`, antennas.txPorts, 'ant-tx:', t.txAntenna)
+      } else {
+        antennaPill('antenna', antennas.rx ?? antennas.tx ?? '—', antennas.rxPorts, 'ant-rx:', t.antenna)
+      }
+    }
+  }
+
+  // The receive filter: the radio's when it reports one, else the mode's usual one, dimmed.
+  const passband: [number, number] | undefined = r?.passband ? [r.passband.lowHz, r.passband.highHz] : passbands[r?.mode ?? '']
+  const passbandHeight = 38
+  function passbandBox(bx: number, y: number) {
+    if(view.directWidth){
+      layers.push(svg('passband-box',bx,y,numberWidth,passbandHeight,'<rect width="64" height="38" rx="4" fill="#193750"/>'))
+      for(const [i,literal] of ['IF WIDTH',view.ifHz?view.ifHz+' Hz':'—'].entries()){
+        layers.push({id:'if-width-'+i,x:bx,y:y+2+15*i,width:numberWidth,height:17,text:{literal,size:i?11:9,align:'center',color:i?'#FFFFFF':'#53DFCD'}})
+      }
+      return
+    }
+    if (!passband) return
+    const bw = numberWidth, bh = passbandHeight, real = r?.passband != null, ink = real ? c.primary : c.outline, label = real ? c.onSurface : c.onSurfaceVariant
+    const base = bh - 13, top = 7
+    // On a frequency scale that takes in both the filter and the tuned frequency, so the line marking
+    // the tuned frequency sits where it is: beside the filter in a sideband, inside it in CW or AM.
+    const [low, high] = passband, from = Math.min(low, 0), to = Math.max(high, 0), pad = (to - from) * .12
+    const x = (f: number) => 4 + (f - from + pad) / (to - from + 2 * pad) * (bw - 8)
+    const slope = Math.min(6, (x(high) - x(low)) / 4)
+    layers.push(svg('passband-box', bx, y, bw, bh, `<rect width="${bw}" height="${bh}" rx="4" fill="${c.surfaceContainer}"/>` +
+      `<path d="M${x(low)} ${base}L${x(low) + slope} ${top}H${x(high) - slope}L${x(high)} ${base}" fill="none" stroke="${ink}" stroke-width="1.5" stroke-linejoin="round"/>` +
+      `<path d="M${x(0)} 3V${base + 2}" stroke="${c.primary}" stroke-width="3" stroke-linecap="round"/>`))
+    // Bound to values, so a scroll redraws the numbers at once rather than at the next render.
+    Object.assign(scene.values, passbandValues(passband))
+    const small = { size: 8, color: label }, wide = passband[1] - passband[0] >= 1000
+    layers.push({ id: 'passband-low', x: bx + 2, y: y + bh - 11, width: bw / 2, height: 11, text: { ...small, value: 'pbLow' } })
+    layers.push({ id: 'passband-high', x: bx - 2 + bw / 2, y: y + bh - 11, width: bw / 2, height: 11, text: { ...small, value: 'pbHigh', align: 'end' } })
+    // Over the tuned-frequency line on a backing of the box's own colour, so the width stays legible where they cross.
+    const labelWidth = 26
+    layers.push(svg('passband-width-backing', bx + (bw - labelWidth) / 2, y + top + 5, labelWidth, 11,
+      `<rect width="${labelWidth}" height="11" rx="2" fill="${c.surfaceContainer}" fill-opacity=".75"/>`))
+    layers.push({ id: 'passband-width', x: bx, y: y + top + 5, width: bw, height: 11,
+      text: { ...small, value: 'pbWidth', align: 'center', ...(wide ? { scale: .001, decimals: 1, suffix: 'K' } : {}) } })
+    if (real && canTune) {
+      // Scroll on an edge to move it; in the middle, sideways shifts the filter and up/down widens it.
+      const step = r?.mode === 'CW' ? 10 : 50, third = bw / 3
+      // A click anywhere on the box offers the mode's common widths.
+      const presets = filterWidths[r?.mode ?? '']
+      const knob = { kind: 'knob' as const, y, height: bh, min: -12000, max: 12000, step, sensitivity: step / 10, continuous: true,
+        ...(presets ? { menu: presets.map(width => ({ label: hz(width), event: `width-${width}` })) } : {}) }
+      scene.controls!.push({ ...knob, id: 'passband-low', label: t.filterLow, x: bx, width: third, value: 'pbLow', event: 'pb-low' })
+      scene.controls!.push({ ...knob, id: 'passband-high', label: t.filterHigh, x: bx + 2 * third, width: third, value: 'pbHigh', event: 'pb-high' })
+      scene.controls!.push({ ...knob, id: 'passband-centre', label: t.filter, x: bx + third, width: third, value: 'pbCentre', event: 'pb-shift',
+        valueY: 'pbWidth', eventY: 'pb-width', minY: 50, maxY: 12000, stepY: step, sensitivityY: step / 5 })
+    }
+  }
+
+  if (!compact) pills(rowY)
+  // The digits' baseline on the bottom of the power pill, the second of the column beside them. A text
+  // layer centres its line in a box 4 taller; the baseline sits half the leading plus the ascent below
+  // the line's top (Roboto's ascent .927 and descent .244 of the size).
+  const topY = rowY + pillsHeight - 2 - ((base.lineHeight - 1.171) / 2 + .927) * scaled
+  const digitsBottom = topY + scaled * base.lineHeight + 4
+
+  if (canTune) {
+    // Over the digits, invisible: the wheel steps the frequency, a drag (or a trackpad's two-finger
+    // scroll) spins it, and the arrow keys step it once it has focus. Narrow modes take finer steps.
+    const fine = ['CW', 'RTTY', 'DATA-USB', 'DATA-LSB'].includes(r?.mode ?? '')
+    scene.controls!.push({ id: 'frequency-knob', label: t.tune, kind: 'knob', x: frequencyX, y: rowY, width: frequencyWidth, height: digitsBottom - rowY,
+      value: 'requested', min: .001, max: 1e7, step: fine ? .01 : .1, sensitivity: fine ? .002 : .01, event: 'tune', continuous: true })
+  }
+  // The receive bar below takes the field's width.
+  const frequencyEndX = frequencyX + fieldWidth + 4
+  const faceStyle=view.readout??'original'
+  const paint=faceStyle==='match'?'#53DFCD':faceStyle==='white'?'#FFFFFF':faceStyle==='inset'?'#6CD8FF':faceStyle==='sdr'?'#8AE7FF':c.accent
+  if(faceStyle==='inset'){
+    const rw=frequencyWidth+10,rh=pillsHeight+55
+    layers.push(svg('readout-frame',frequencyX-5,rowY-4,rw,rh,
+     `<rect width="${rw}" height="${rh}" rx="7" fill="#40505D"/><rect x="0" y="0" width="${rw}" height="${rh-1.5}" rx="7" fill="#060E16"/><rect x="2" y="3" width="${rw-4}" height="${rh-6}" rx="5" fill="#102433"/><path d="M6 4H${rw-6}" stroke="#1F394C"/>`))
+  }
+  if (r?.frequencyHz != null || requestedHz !== undefined) {
+    const mhz = Math.floor(requested / 1000)
+    const mhzDigits = Math.max(1, String(mhz).length)
+    // From 100 MHz up the Hz are noise on the display, and the room goes to the MHz.
+    const hz = mhz < 100
+    const group = e.locale.startsWith('es') ? '.' : ',', decimal = e.locale.startsWith('es') ? ',' : '.'
+    const digits = (mhz > 0 ? mhzDigits + .5 + 3 : Math.max(1, String(Math.floor(requested)).length)) + (hz ? .5 + 1.8 : 0)
+    let x = Math.max(frequencyX, frequencyX + fieldWidth - digits * digit)
+    // Each digit group twice, in the same place: the request while one is pending, and otherwise the
+    // radio's own frequency in Hz, which follows the dial as the radio reports it. Bound to the
+    // request alone, the digits would wait for the next render to show a turn of the radio's knob.
+    const follows = r?.frequencyHz != null
+    if(faceStyle==='lcd'||faceStyle==='lcdTurquoise'){
+      lcd(layers,x,rowY+pillsHeight,digit,mhz,requested,follows,live?(faceStyle==='lcdTurquoise'?'#70FFED':'#B9F598'):c.outline)
+    }else{
+    type Text = NonNullable<SvgSceneLayer['text']>
+    function part(id: string, count: number, spec: Text, small = false, radio?: Text) {
+      const partSize = small ? size * .6 : size
+      const pw = count * digit
+      const box = { x, y: topY + (small ? scaled * .4 * .85 : 0), width: pw + 4, height: scaled * (small ? .6 : 1) * base.lineHeight + 4 }
+      const style = { size: partSize, fontFamily: base.fontFamily ?? undefined, lineHeight: base.lineHeight, color: live ? paint : c.outline,
+        ...(faceStyle==='sdr'?{size:partSize*.95,fontWeight:600,letterSpacing:-.25,glow:'#115A79',color:live?(small?'#42C7ED':paint):c.outline}:{}),
+        ...(faceStyle==='white'?{fontWeight:600}:{}),
+        ...(faceStyle==='match'?{fontWeight:600,color:live?(small?'#A0F5EB':paint):c.outline}:{}),
+        ...(faceStyle==='inset'?{glow:'#08435E'}:{}) }
+      if (follows && radio) {
+        layers.push({ id, ...box, when: { value: 'pending', is: 1 }, text: { ...style, ...spec } })
+        layers.push({ id: `${id}-radio`, ...box, when: { value: 'pending', is: 0 }, text: { ...style, ...radio } })
+      } else layers.push({ id, ...box, text: { ...style, ...spec } })
+      x += pw
+    }
+    const hzOf = { value: 'radio.frequencyHz' }
+    if (mhz > 0) {
+      part('frequency-mhz', mhzDigits, { value: 'requested', scale: .001, truncate: true, fontWeight: 700 }, false, { ...hzOf, scale: 1e-6, truncate: true, fontWeight: 700 })
+      part('frequency-group', .5, { literal: group })
+      part('frequency-khz', 3, { value: 'requested', truncate: true, modulo: 1000, minIntegerDigits: 3 }, false, { ...hzOf, scale: .001, truncate: true, modulo: 1000, minIntegerDigits: 3 })
+    } else {
+      part('frequency-khz', Math.max(1, String(Math.floor(requested)).length), { value: 'requested', truncate: true, fontWeight: 700 }, false, { ...hzOf, scale: .001, truncate: true, fontWeight: 700 })
+    }
+    if (hz) {
+      part('frequency-decimal', .5, { literal: decimal })
+      part('frequency-hz', 1.8, { value: 'requested', scale: 1000, modulo: 1000, minIntegerDigits: 3 }, true, { ...hzOf, modulo: 1000, minIntegerDigits: 3 })
+    }
+    }
+  } else {
+    text('frequency', '— MHz', frequencyX, topY, frequencyWidth, 'display', c.outline)
+  }
+  rightColumn(rowY, middleX)
+
+  // Digits have no descenders: the meter starts just under their baseline, not under their line's box.
+  let y = rowY + pillsHeight + 6
+  const status = !r?.id ? t.none : r.stale ? t.stale : t[r.status]
+  // As wide as the frequency above it.
+  const barX = frequencyX, barWidth = Math.max(1, frequencyEndX - frequencyX)
+  const bottom = top + h - line - 6
+  // A tune's confirmation is transient: it never takes room from the panadapter, whose size would
+  // otherwise jump with every click. Only a lasting state — a problem, no connection — does.
+  const lasting = r?.problem || (!live ? status : '')
+  // The meter and the passband box show whenever they end above the panel's bottom edge, or above
+  // the lasting notice when there is one. Narrow, the row of pills under the meter comes first: the
+  // meter shows only if that row still fits below it.
+  const floor = lasting ? bottom - 4 : top + h - 6, bar = 18, meterHeight = Math.max(line, bar + 26)
+  const meterEnd = compact ? Math.max(y + meterHeight + 6, rightBottom + 10) + Math.max(pillsHeight, passbandHeight) : y + meterHeight
+  const meterFits = w >= 220 && meterEnd <= floor
+  const passbandFits = !compact && w >= 220 && leftBottom <= floor
+  // Under the pills, beside the meter.
+  if (passbandFits) passbandBox(left + 12, rowY + pillsHeight + pillGap * 2)
+  if (meterFits) {
+    // Drawn from the radio's live values: no render is needed for the bars, the numbers, or the
+    // switch between receive and transmit. Only the dBm/S-unit labels, the power ceiling and the SWR
+    // hold come from here.
+    // The receive level sits inside the bar at its left, the SWR at its right.
+    const meterWidth = barWidth, meterX = barX, numberX = meterX + 3, numberY = y + 2, numberW = Math.min(60, meterWidth - 6)
+    const swrX = meterX + meterWidth - 3 - numberW
+    const rx = { value: 'radio.transmitting', input: [0, 1] as [number, number], output: [1, 0] as [number, number] }
+    const tx = { value: 'radio.transmitting', input: [0, 1] as [number, number], output: [0, 1] as [number, number] }
+    // Off the scene while receiving: a layer that needs a second condition beside its own opacity.
+    const offWhileRx = { value: 'radio.transmitting', input: [0, 1] as [number, number], output: [10000, 0] as [number, number] }
+    const track = mix(c.surface, c.outlineVariant, .4)
+    const frame = (ticks: number[], majors: number[], at: (v: number) => number) => `<path d="M0 ${bar + 2.5}H${meterWidth}" stroke="${c.onSurface}" stroke-width="1"/>` +
+      ticks.map(v => `<path d="M${Math.min(meterWidth - .5, Math.max(.5, at(v)))} ${bar + 2}v${majors.includes(v) ? 6 : 4}" stroke="${c.onSurface}" stroke-width="1"/>`).join('')
+    const labelLayers = (id: string, labels: [number, string][], at: (v: number) => number, opacity: typeof rx) => {
+      for (const [v, tick] of labels) {
+        layers.push({ id: `${id}-${tick}`, x: meterX + at(v) - 14, y: y + bar + 9, width: 28, height: 16, opacity,
+          text: { literal: tick, size: 10, color: c.onSurfaceVariant, align: 'center' } })
+      }
+    }
+    const numberText = { size: 10, fontFamily: label.fontFamily ?? undefined, fontWeight: 600, lineHeight: 1.2, color: c.onSurface }
+    // SWR reads in the ink — above the warning level, in the error colour — on a glow of the face that lifts it off the bars.
+    const swrColor = c.onSurface, swrWarningColor = c.error, swrGlow = c.surface
+
+    const dialTarget=scene.controls!.find(item=>item.id==='frequency-knob')
+    if(dialTarget)dialTarget.height=Math.min(dialTarget.height,y-dialTarget.y)
+    scene.controls!.push({id:'kn3a-meter', kind:'button',label:view.showSwr?'Show S-meter':'Show SWR',x:meterX,y:y+2,width:meterWidth,height:view.showSwr?bar+23:25,event:'toggle-meter'})
+    if (view.showSwr) {
+      // Same meter footprint. Use the live host value on TX and a labelled last TX average on RX.
+      const last=live ? r?.lastTransmission?.swrAverage : null
+      const valid=typeof last==='number' && Number.isFinite(last) && last>=1
+      const n=meterWidth>=146?38:24, span=meterWidth-10
+      const curve=(u:number)=>12*(2*u-1)**2
+      const f=(v:number)=>v.toFixed(2)
+      let dim='',previous=''
+      const active:SvgSceneLayer[]=[]
+      for(let i=0;i<n;i++){
+        const u=(i+.5)/n, threshold=1+2*u
+        const x=5+u*span, cy=16+curve(u), bw=span/n*.75
+        const angle=Math.atan(48*(2*u-1)/span)*180/Math.PI
+        const ink=threshold<=1.8?'#52E2CE':threshold<=2.4?'#FFC15C':'#FF716F'
+        const rect=(color:string)=>`<rect x="${f(x-bw/2)}" y="${f(cy)}" width="${f(bw)}" height="9" rx=".65" fill="${color}" transform="rotate(${f(angle)} ${f(x)} ${f(cy+4.5)})"/>`
+        dim+=rect('#304553')
+        if(valid && last>=threshold)previous+=rect(ink)
+        active.push({...svg('ratio-live-'+i,meterX,y,meterWidth,41,rect(ink)),translateX:offWhileRx,
+          opacity:{value:'radio.swr',input:[threshold-.001,threshold],output:[0,1]}})
+      }
+      for(const v of [1,1.5,2,2.5,3]){
+        if(meterWidth<126 && v%1)continue
+        const u=(v-1)/2,x=5+span*u,yy=curve(u)
+        const ink=v<2?c.onSurface:v===2?'#FFC15C':'#FF947F'
+        dim+=`<path d="M${f(x)} ${f(yy+11)}v3" stroke="${ink}" stroke-width="1"/>`
+        layers.push({id:'ratio-label-'+Math.round(v*10),x:meterX+x-11,y:y+yy,width:22,height:11,
+          text:{literal:v===3?'3+':String(v),size:9,color:ink,align:'center'}})
+      }
+      layers.push(svg('ratio-arc',meterX,y,meterWidth,41,dim))
+      if(previous)layers.push({...svg('ratio-last',meterX,y,meterWidth,41,previous),opacity:rx})
+      layers.push(...active)
+      const txt={...numberText,size:meterWidth<125?9:10,align:'center' as const,fontWeight:700,color:'#57E5D5',glow:c.surface}
+      const box={x:meterX,y:y+28,width:meterWidth,height:15}
+      layers.push({id:'ratio-tx',...box,opacity:tx,text:{...txt,value:'radio.swr',prefix:'SWR ',decimals:1}})
+      layers.push({id:'ratio-rx',...box,opacity:rx,text:{...txt,literal:valid?'Last SWR '+last.toFixed(1):'SWR —'}})
+    } else {
+    // KN3A low-profile arched receive meter, S9 at 54/114 of full scale.
+    const sample=view.meterReading
+    const local=sample && sample.status!=='Select Icom' && r?.meters.signalDbm==null
+    if(local) scene.values.kn3aDb=sample.value?.db ?? -130
+    const db=local?sample.value?.db:r?.meters.signalDbm
+    const level=db==null?0:Math.max(0,Math.min(114,db+127))
+    const sUnits=view.meterScale!=='dbm'
+    const n=meterWidth>=146?38:24
+    const pad=5, span=meterWidth-2*pad
+    const px=(u:number)=>pad+span*u
+    const curve=(u:number)=>12*Math.pow(2*u-1,2)
+    const f=(v:number)=>v.toFixed(2)
+    let art=''
+    for(let i=0;i<n;i++){
+      const u=(i+.5)/n, x=px(u), cy=curve(u)+16
+      const a=Math.atan(48*(2*u-1)/span)*180/Math.PI
+      const color=(i+.5)*114/n>level?'#304553':u<.48?'#52E2CE':u<.76?'#FFC15C':'#FF716F'
+      const bw=span/n*.75
+      art+=`<rect x="${f(x-bw/2)}" y="${f(cy)}" width="${f(bw)}" height="9" rx=".65" fill="${color}" transform="rotate(${f(a)} ${f(x)} ${f(cy+4.5)})"/>`
+    }
+    const marks=meterWidth>=220?[6,18,30,42,54,64,74,94,114]:meterWidth>=145?[6,18,30,42,54,74,94,114]:[6,30,54,74,114]
+    for(const v of marks){
+      const u=v/114,x=px(u),yy=curve(u)
+      const ink=v===54?'#58E6D4':v>54?(v>74?'#FF947F':'#FFD27B'):c.onSurface
+      art+=`<path d="M${f(x)} ${f(yy+11)}v3" stroke="${ink}" stroke-width="1"/>`
+      const caption=v>54?'+'+(v-54):v===6?'S1':String(v/6)
+      layers.push({id:'arc-tick-'+v,x:meterX+x-11,y:y+yy,width:22,height:11,opacity:rx,text:{literal:caption,size:meterWidth<190?8:9,color:ink,align:'center'}})
+    }
+    layers.push({...svg('rx-arc',meterX,y,meterWidth,41,art),opacity:rx})
+    const since = 'radio.secondsSinceTransmit', average = 'radio.swrAverage'
+    const offWhileTx = { value: 'radio.transmitting', input: [0, 1] as [number, number], output: [0, 10000] as [number, number] }
+    const held = (seconds: number) => ({ value: since, input: [seconds, seconds + .01] as [number, number], output: [1, 0] as [number, number] })
+    const above = (swr: number, shown: boolean) => ({ value: average, input: [swr, swr + .001] as [number, number], output: (shown ? [10000, 0] : [0, 10000]) as [number, number] })
+    const sLabel=level>54?'S9+'+Math.round(level-54):'S'+(level/6).toFixed(1)
+    const caption=db==null?(sample?.status==='Select Icom'?'—':sample?.status??'—'):sUnits?(local?sample.value?.label:sLabel):'~'+Math.round(db)+' dBm'
+    const centerBox={x:meterX+meterWidth/2-31,y:y+27,width:62,height:16}
+    if(!view.longSwrHold)layers.push({id:'receive-level',...centerBox,opacity:rx,translateX:{value:since,input:[3,3.01],output:[10000,0]},text:{...numberText,literal:caption??'—',size:11,color:'#57E5D5',align:'center'}})
+    const heldText = { ...numberText, value: average, prefix: 'SWR ', decimals: 1, color: swrColor, glow: swrGlow, align: 'center' as const }, warningText = { ...heldText, color: swrWarningColor, fontWeight: 700 }
+    layers.push({ id: 'swr-held', ...centerBox, translateY: offWhileTx, opacity: held(swrHoldMillis / 1000), translateX: above(swrWarning, false), text: heldText })
+    layers.push({ id: 'swr-held-warning', ...centerBox, translateY: offWhileTx, opacity: held(swrHoldMillis / 1000), translateX: above(swrWarning, true), text: warningText })
+    layers.push({ id: 'swr-held-long', ...centerBox, translateY: offWhileTx, opacity: held(swrHighHoldMillis / 1000), translateX: above(swrHigh, true), text: warningText })
+    // The scale's own labels switch it too.
+    scene.controls!.push({ id: 'meter-scale-axis', label: t.meterScale, kind: 'button', x: meterX, y: y + 27, width: meterWidth, height: 16, event: 'toggle-scale', opacity: rx })
+
+    // Automatic TX view uses the same arc geometry as RX. Bind each segment
+    // to the host's live output reading so keying need not wait for render.
+    const ceiling = r?.maxWatts && r.maxWatts > 0 ? r.maxWatts : 100
+    const wattLabels=meterWidth<126?[0,.5,1]:[0,.25,.5,.75,1]
+    let dark='', ticks=''
+    const lit:SvgSceneLayer[]=[]
+    for(let i=0;i<n;i++){
+      const u=(i+.5)/n,x=px(u),cy=curve(u)+16,bw=span/n*.75
+      const angle=Math.atan(48*(2*u-1)/span)*180/Math.PI
+      const rect=(color:string)=>`<rect x="${f(x-bw/2)}" y="${f(cy)}" width="${f(bw)}" height="9" rx=".65" fill="${color}" transform="rotate(${f(angle)} ${f(x)} ${f(cy+4.5)})"/>`
+      dark+=rect('#304553')
+      const limit=u*ceiling
+      lit.push({...svg('tx-watt-'+i,meterX,y,meterWidth,41,rect('#FF745D')),translateX:offWhileRx,
+        opacity:{value:'radio.powerOut',input:[limit-.001,limit],output:[0,1]}})
+    }
+    for(const u of wattLabels){
+      const x=px(u),yy=curve(u),v=ceiling*u
+      ticks+=`<path d="M${f(x)} ${f(yy+11)}v3" stroke="${c.onSurface}" stroke-width="1"/>`
+      layers.push({id:'tx-mark-'+Math.round(u*100),x:meterX+x-15,y:y+yy,width:30,height:11,opacity:tx,
+        text:{literal:String(Number(v.toFixed(1)))+(u===1?'W':''),size:9,color:c.onSurface,align:'center'}})
+    }
+    layers.push({...svg('tx-arc',meterX,y,meterWidth,41,dark+ticks),opacity:tx},...lit)
+    const txReadout={...numberText,value:'radio.swr',prefix:'SWR ',decimals:1,color:swrColor,glow:swrGlow,align:'center' as const}
+    layers.push({id:'tx-swr',...centerBox,opacity:tx,text:txReadout})
+    layers.push({id:'tx-swr-warning',...centerBox,translateX:offWhileRx,
+      opacity:{value:'radio.swr',input:[swrWarning,swrWarning+.001],output:[0,1]},
+      text:{...txReadout,color:swrWarningColor,fontWeight:700}})
+    }
+    y += meterHeight + 6
+  }
+  // Narrow: the pills and the passband box, in a row of their own above the panafall.
+  // The panafall below the longest column.
+  y = Math.max(y, rightBottom + 10, passbandFits ? leftBottom + 10 : 0)
+  if (compact) {
+    pills(y)
+    passbandBox(left + 12 + pillWidth + 8, y)
+    y += Math.max(pillsHeight, passbandHeight) + 10
+  }
+  const panBottom = view.wideRow ? y+84 : lasting ? bottom - 6 : top + h - 8
+  const choices=presetsFor(r?.mode)
+  if (!view.hidden?.includes('kn3a-bw') && (r?.passband||view.directWidth) && live && choices.length>0 && w >= 188 && panBottom-y >= 22) {
+    const bw = Math.min(choices[3]>=1000?43:36,Math.floor((w-46)/4)), gap=4, by=y, bh=22
+    const base=left+Math.floor((w-4*bw-3*gap+26)/2)
+    layers.push({id:'bw-title',x:base-26,y:by+1,width:23,height:20,text:{literal:'BW',size:11,align:'center',color:c.onSurface}})
+    const actual=r?.passband?r.passband.highHz-r.passband.lowHz:view.ifHz
+    for(const [i,hz] of choices.entries()){
+      const id='passband-kn3a-'+hz, bx=base+i*(bw+gap), selected=actual===hz
+      layers.push(svg(id+'-bg',bx,by,bw,bh,`<rect width="${bw}" height="22" rx="5" fill="${selected?'#53DFCD':'#193750'}"/>`))
+      layers.push({id:id+'-label', x:bx,y:by+1,width:bw,height:20,text:{literal:String(hz),size:bw<38&&hz>=1000?11:12,align:'center',color:selected?'#092432':'#FFFFFF'}})
+      if(canTune) scene.controls!.push({id,kind:'button',label:hz+' Hz',x:bx,y:by,width:bw,height:bh,event:'width-'+hz})
+    }
+    y+=28
+  }
+  const g=view.gain
+  if(g&&live&&w>=188&&panBottom-y>=22){
+    const allItems=[{id:'kn3a-amp',label:'P.AMP '+(g.att===32?'OFF':g.amp===undefined?'?':g.amp?(g.single?'ON':g.amp):'OFF'),on:!!g.amp&&g.att!==32}]
+    if(!g.single)allItems.push({id:'kn3a-att',label:'ATT '+(g.att===undefined?'?':g.att?'ON':'OFF'),on:!!g.att})
+    for(const k of ['nb','nr'] as const)allItems.push({id:'kn3a-'+k,label:k.toUpperCase()+(g[k]===undefined?'?':g[k]===1?'-ON':''),on:g[k]===1})
+    const items=allItems.filter(item=>!view.hidden?.includes(item.id))
+    const natural=items.reduce((n,{id})=>n+4+(id==='kn3a-amp'?74:id==='kn3a-att'?56:48),-4)
+    const scale=natural>0?Math.min(1,(w-8)/natural):1
+    const widths=items.map(({id})=>Math.floor((id==='kn3a-amp'?74:id==='kn3a-att'?56:48)*scale))
+    let nextX=left+Math.floor((w-widths.reduce((a,b)=>a+b,0)-4*(items.length-1))/2)
+    for(const [index,{id,label,on}] of items.entries()){
+      const bw=widths[index], bx=nextX
+      nextX+=bw+4
+      layers.push(svg(id+'-bg',bx,y,bw,22,`<rect width="${bw}" height="22" rx="5" fill="${on?(id==='kn3a-att'?'#FFB45A':'#53DFCD'):'#193750'}"/>`))
+      layers.push({id:id+'-label',x:bx,y:y+1,width:bw,height:20,text:{literal:label,size:Math.floor(11*scale),align:'center',color:on?'#092432':'#FFFFFF'}})
+      if(canTune)scene.controls!.push({id,kind:'button',label,x:bx,y,width:bw,height:22,event:id})
+    }
+    if(items.length)y+=28
+  }
+  if(view.bandButtons&&live&&w>=220&&panBottom-y>=22){
+    const gap=w>=300?4:2
+    const bw=Math.min(32,Math.floor((w-12-8*gap)/9))
+    const base=left+Math.floor((w-9*bw-8*gap)/2)
+    const active=bandOf(r?.frequencyHz)
+    for(const [i,b] of bands.entries()){
+      const id='hf-band-'+b,bx=base+i*(bw+gap),on=active===b
+      layers.push(svg(id+'-bg',bx,y,bw,22,`<rect width="${bw}" height="22" rx="5" fill="${on?'#53DFCD':'#193750'}"/>`))
+      layers.push({id:id+'-label',x:bx,y:y+1,width:bw,height:20,text:{literal:String(b),size:bw<26?10:11,align:'center',color:on?'#092432':'#FFFFFF'}})
+      if(canTune&&r?.id)scene.controls!.push({id,kind:'button',label:b+' meters',x:bx,y,width:bw,height:22,event:'hf-'+b+':'+encodeURIComponent(r.id)})
+    }
+    y+=28
+  }
+  const sp = view.spectrum ?? spectrumConfig({})
+  const trace = c[sp.trace] ?? c.primary
+  const panadapter = sp.display !== 'off' && r?.id !== undefined && r?.id !== null && panBottom - y >= (sp.display === 'both' ? 100 : 60)
+  const notice = lasting || (panadapter ? '' : pending)
+  if (notice) text('confirmation', notice, left + 12, bottom, w - 24, 'label', c.onSurfaceVariant)
+  // The rest of the panel, drawn by the host from the radio's own scope. The app tunes on a click, the
+  // wheel or a drag of the dial's line, pans on a drag of the picture, zooms on a drag of the scale, and
+  // sets the levels on a drag of the strip at the right; the event hears where each but a pan ended.
+  if (panadapter) {
+    const pw = w - 24, ph = panBottom - y
+    const plan = r ? planFor(r, view.panWidthHz, pw, ph, sp.display === 'waterfall' ? 'waterfall' : 'spectrum', view.where, {
+      boundary: c.warningBright, stripe: c.warningDarker, modeTag: c.warningLight, modeInk: c.warningDarker, outside: alpha(c.onSurface, .14),
+    }) : []
+    scene.controls!.push({ id: 'panadapter', label: t.panadapter, kind: 'bandScope', x: left + 12, y, width: pw, height: ph, after: 'face',
+      ...(view.panWidthHz ? { span: view.panWidthHz } : {}),
+      ...(view.radio ? { radio: view.radio } : {}), display: sp.display === 'pan' ? 'spectrum' : sp.display as 'both' | 'waterfall',
+      split: view.split ?? .5, follow: .15, event: 'scope',
+      ...(view.floor !== undefined ? { floor: view.floor } : {}), ...(view.range !== undefined ? { range: view.range } : {}),
+      // Each waterfall row is the loudest since the last; the theme's is quiet in the panafall's own colour.
+      waterfallSpeed: view.rows ?? defaultWaterfallRows,
+      // A tighter window than the panadapter's 80 dB, just above the noise: a weak signal lights up
+      // where the trace would barely lift.
+      waterfallFloor: 3, waterfallRange: 50,
+      ...(sp.colors === 'theme' ? { waterfallColors: themeWaterfall(c) } : { palette: sp.colors }),
+      center: { spectrum: { color: c.primary, width: 3 }, waterfall: { color: c.primary, width: 3 } },
+      overlays: passband ? [{ from: passband[0], to: passband[1], spectrum: { fill: alpha(c.primary, .25) }, waterfall: { fill: alpha(c.onSurface, .15) } }] : [],
+      backgroundColor: c.surfaceContainer, traceColor: trace, fillColor: alpha(trace, .4), fillColorBottom: alpha(trace, 0), gridColor: c.outlineVariant, gridDashed: true,
+      // The level strip takes the scale's colours.
+      scale: { gap: 18, background: c.surfaceContainer, ticks: { color: c.onSurfaceVariant, width: 1, offset: 0, length: 4 }, labels: { color: c.onSurfaceVariant, size: 10, offset: 4 } },
+      ...(plan.length ? { layers: plan } : {}) })
+  }
+  return scene
+}
+
+/**
+ * The band plan over a panafall [width] by [height] pixels showing [shownHz] about [r]'s dial, its labels
+ * hanging from [top]: the whole band, and whatever else the sweep takes in. The operator pans and zooms
+ * natively and the panel hears where only once a gesture ends, so drawn about the dial alone, an edge
+ * the picture was panned to would be missing.
+ */
+function planFor(r: PanelRadioState, shownHz: number | undefined, width: number, height: number, top: string, where: Where | undefined, ink: PlanInk): PanelSceneSpectrumLayer[] {
+  const sp = r.spectrum, sweep = sp?.lowHz != null && sp.highHz != null && sp.highHz > sp.lowHz ? [sp.lowHz / 1000, sp.highHz / 1000] : undefined
+  const sweepHz = sweep ? (sweep[1] - sweep[0]) * 1000 : (sp?.spanHz ?? 0) * 2
+  const shown = shownHz ?? sweepHz
+  if (r.frequencyHz == null || !shown || width <= 0) return []
+  const band = bandForFrequency(r.frequencyHz / 1000), edges = bandEdges[band]
+  if (!edges) return []
+  const dial = r.frequencyHz / 1000, reach = Math.max(shown, sweepHz) / 1000
+  return planLayers(where ? bandPlan(band, where) : [{ from: edges[0], to: edges[1], mode: null }], {
+    hzPerPx: shown / width, top, height, edgesOnly: !where, ink,
+    window: [Math.min(edges[0], dial - reach, sweep?.[0] ?? dial), Math.max(edges[1], dial + reach, sweep?.[1] ?? dial)],
+  })
+}
+

@@ -1,0 +1,15 @@
+{
+  "name": "kn3a-radio-cw",
+  "version": "0.9.11",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node bands.cjs && node check.cjs && node dial.cjs && node gain.cjs && node layout.cjs && node models.cjs && node readout.cjs && node ref.cjs && node scope.cjs && node span.cjs && node stack.cjs && node wf.cjs && node wide.cjs"
+  },
+  "devDependencies": {
+    "@ham2k/extension-sdk": "1.33.2",
+    "@ham2k/extension-tools": "1.33.2",
+    "@ham2k/lib-operation-data": "1.2.1",
+    "esbuild": "0.28.2"
+  }
+}
