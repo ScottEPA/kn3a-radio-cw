@@ -1,3 +1,4 @@
+import {drawSteps} from './waterfall.ts'
 // Copyright ©️ 2026 Sebastian Delmont <sd@ham2k.com>
 // SPDX-License-Identifier: MPL-2.0
 import type { JSONValue, PanelHook, PanelRadioState, PanelRadioSet, PanelRadioResult, PanelRadioSpectrumSet, PanelEnvironment, PanelSceneSpectrumLayer, SvgScene, SvgSceneLayer } from '@ham2k/extension-sdk'
@@ -76,7 +77,7 @@ const buttons = [
 function hiddenButtons(config:Record<string,unknown>){
  return buttons.filter(([key])=>config['show_'+key]===false).map(([key])=>'kn3a-'+key)
 }
-type View = ScopeView & { readout?:string; wideRow?:boolean; bandButtons?:boolean; directWidth?:boolean; ifHz?:number; hidden?:string[]; gain?:{single:boolean,amp?:number,att?:number,nb?:number,nr?:number}; showSwr?: boolean; meterReading?: Awaited<ReturnType<ReturnType<typeof makeMeter>>>; longSwrHold?: boolean; radio?: string; spectrum?: Spectrum; panWidthHz?: number; meterScale?: MeterScale; where?: Where }
+type View = ScopeView & { readout?:string; wideRow?:boolean; fineButtons?:boolean; bandButtons?:boolean; directWidth?:boolean; ifHz?:number; hidden?:string[]; gain?:{single:boolean,amp?:number,att?:number,nb?:number,nr?:number}; showSwr?: boolean; meterReading?: Awaited<ReturnType<ReturnType<typeof makeMeter>>>; longSwrHold?: boolean; radio?: string; spectrum?: Spectrum; panWidthHz?: number; meterScale?: MeterScale; where?: Where }
 /** Above this an SWR reads as a warning. */
 const swrWarning = 1.8
 const swrHoldMillis = 3000
@@ -272,7 +273,7 @@ export function createRadioPanel(host: RadioHost): PanelHook {
       const found = station ? regionAndCountryForDxccCode(entityForCall(station).dxccCode) : {}
       const where = found.ituRegion != null || found.countryCode ? found : undefined
       return { kind: 'svgScene', title: r?.name?.trim() || t.title, scene: radioDocument(args.environment, r, p.requested, pending, {
-        ...view(key), readout:String(args.config.readout??'original'), wideRow:args.config.wideRow===true, bandButtons:args.config.bandButtons!==false, directWidth:!!direct(r,fallback), ifHz:await readWidth(host,r,selection,fallback), hidden:hiddenButtons(args.config), meterReading: view(key).showSwr ? undefined : await sample(r,selection,fallback), gain:await gain(r,selection,fallback), radio: selection, spectrum: spectrumConfig(args.config), panWidthHz, longSwrHold, where,
+        ...view(key), readout:String(args.config.readout??'original'), wideRow:args.config.wideRow===true, fineButtons:args.config.fineButtons===true&&!args.config.scope, bandButtons:args.config.bandButtons!==false, directWidth:!!direct(r,fallback), ifHz:await readWidth(host,r,selection,fallback), hidden:hiddenButtons(args.config), meterReading: view(key).showSwr ? undefined : await sample(r,selection,fallback), gain:await gain(r,selection,fallback), radio: selection, spectrum: spectrumConfig(args.config), panWidthHz, longSwrHold, where,
       }) }
     },
     async onEvent(args, ctx) {
@@ -794,7 +795,7 @@ export function radioDocument(e: PanelEnvironment, r: PanelRadioState | null, re
     passbandBox(left + 12 + pillWidth + 8, y)
     y += Math.max(pillsHeight, passbandHeight) + 10
   }
-  const panBottom = view.wideRow ? y+84 : lasting ? bottom - 6 : top + h - 8
+  const panBottom = view.wideRow ? y+112 : lasting ? bottom - 6 : top + h - 8
   const choices=presetsFor(r?.mode)
   if (!view.hidden?.includes('kn3a-bw') && (r?.passband||view.directWidth) && live && choices.length>0 && w >= 188 && panBottom-y >= 22) {
     const bw = Math.min(choices[3]>=1000?43:36,Math.floor((w-46)/4)), gap=4, by=y, bh=22
@@ -839,6 +840,12 @@ export function radioDocument(e: PanelEnvironment, r: PanelRadioState | null, re
       layers.push({id:id+'-label',x:bx,y:y+1,width:bw,height:20,text:{literal:String(b),size:bw<26?10:11,align:'center',color:on?'#092432':'#FFFFFF'}})
       if(canTune&&r?.id)scene.controls!.push({id,kind:'button',label:b+' meters',x:bx,y,width:bw,height:22,event:'hf-'+b+':'+encodeURIComponent(r.id)})
     }
+    y+=28
+  }
+  if(view.fineButtons&&live&&w>=228&&panBottom-y>=22){
+    const title=w>=310?74:0, x=left+Math.floor((w-title-228)/2)
+    if(title) layers.push({id:'fine-title',x,y:y+1,width:70,height:20,text:{literal:'FINE TUNE',size:10,align:'center',color:'#60E2D4'}})
+    drawSteps(scene,x+title,y,r)
     y+=28
   }
   const sp = view.spectrum ?? spectrumConfig({})

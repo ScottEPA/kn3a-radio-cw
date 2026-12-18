@@ -1,12 +1,19 @@
 # KN3A Icom Radio + Band Scope
 
-Scott Lithgow, KN3A · Ham2K HaLo dashboard · 0.9.11 release candidate
+Scott Lithgow, KN3A · Ham2K HaLo dashboard · 0.9.17
 
 Control an IC-7300 MK2, original IC-7300 or IC-705 alongside a live spectrum and waterfall. Adapted from Sebastian Delmont’s [KI2D Radio Panel](https://github.com/ham2k/extensions/tree/main/extensions/dashboard/ki2d-radio-panel) and [Ham2K Band Scope](https://github.com/ham2k/extensions/tree/main/extensions/dashboard/ham2k-band-scope).
 
-[Download kn3a-radio-cw-0.9.11.h2kext](kn3a-radio-cw-0.9.11.h2kext?raw=true)
+[Download kn3a-radio-cw-0.9.17.h2kext](kn3a-radio-cw-0.9.17.h2kext?raw=true)
 
 Install the downloaded .h2kext in HaLo and add KN3A Icom Radio + Band Scope to a dashboard. Requires API 34, radio write access and raw radio access for Icom CI-V commands. Start with Automatic for the logging radio. For a renamed radio, select the receiver and appropriate S-meter fallback. Each placement uses one receiver.
+
+## Fine Tune in v0.9.17
+
+Use the paired −50 Hz / +50 Hz and −10 Hz / +10 Hz buttons to adjust the receiver frequency. Both options start off. In panel settings, enable either or both.
+
+- **Show Fine Tune below radio controls** adds a row below the band buttons.
+- **Replace span presets with Fine Tune** puts the buttons above the band scope. Drag the frequency scale to adjust the displayed span.
 
 ## Operating the panel
 - Follow the logging radio automatically or select a receiver manually. There’s an S-meter fallback for renamed radios. Tune from the frequency display, adjust mode, power and passband, and operate tuner and antenna controls where supported. The curved meters show received signal, transmit power and SWR. You can switch between S-units and estimated dBm.
@@ -21,7 +28,7 @@ Install the downloaded .h2kext in HaLo and add KN3A Icom Radio + Band Scope to a
 
 Allowing HaLo to adjust the bandscope can enable wider spans but may override manual radio REF changes. Hide REF and use WF for local display adjustments. WF supports ±30 dB. Double-click the levels strip to reset the local override and spectrum levels.
 
-Core functions were exercised on all three radios across two computers during development. The latest layout and readout work was tested primarily on the MK2. Full 0.9.11 hardware regression testing is pending.
+KN3A tested v0.9.17 on the IC-7300 MK2, original IC-7300 and IC-705.
 
 ## Development
 

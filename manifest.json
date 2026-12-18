@@ -1,7 +1,7 @@
 {
   "key": "kn3a-radio-cw",
   "name": "KN3A Icom Radio + Band Scope",
-  "version": "0.9.11",
+  "version": "0.9.17",
   "description": "Icom controls, curved meters and Band Scope with spots and annotations. Based on KI2D Radio Panel and Ham2K Band Scope by Sebastian Delmont.",
   "category": "dashboard",
   "icon": "radio-handheld",
