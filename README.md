@@ -1,8 +1,10 @@
 # KN3A Icom Radio + Band Scope
 
-Scott Lithgow, KN3A · Ham2K HaLo dashboard · 0.9.17
+Ham2K HaLo dashboard · 0.9.17
 
-Control an IC-7300 MK2, original IC-7300 or IC-705 alongside a live spectrum and waterfall. Adapted from Sebastian Delmont’s [KI2D Radio Panel](https://github.com/ham2k/extensions/tree/main/extensions/dashboard/ki2d-radio-panel) and [Ham2K Band Scope](https://github.com/ham2k/extensions/tree/main/extensions/dashboard/ham2k-band-scope).
+**Sebastián Delmont (KI2D)** created the [Radio Panel](https://github.com/ham2k/extensions/tree/main/extensions/dashboard/ki2d-radio-panel) and [Ham2K Band Scope](https://github.com/ham2k/extensions/tree/main/extensions/dashboard/ham2k-band-scope) that made this project possible. His work on [Ham2K HaLo](https://github.com/ham2k/halo) gave other operators a way to build on those tools.
+
+**Scott Lithgow (KN3A)** combined and adapted both extensions so operators can control an IC-7300 MK2, original IC-7300 or IC-705 alongside a live spectrum and waterfall.
 
 [Download kn3a-radio-cw-0.9.17.h2kext](kn3a-radio-cw-0.9.17.h2kext?raw=true)
 
@@ -36,4 +38,11 @@ Using Node 24, run `npm install`, `npm run build`, then `npm test`. Zip only bui
 
 ## Credits and licensing
 
-Developed by KN3A with AI assistance. Radio Panel adaptations are covered by [MPL 2.0](https://www.mozilla.org/MPL/2.0/). Band Scope and panel theme adaptations under src/scope retain Sebastian Delmont’s MIT notice in [LICENSE-scope.txt](LICENSE-scope.txt).
+Scott developed the Icom adaptations with AI assistance and tested them on all three radios. His contributions include the curved signal, power and SWR meters, one-click bandwidth presets, per-band waterfall adjustments and Fine Tune controls.
+
+The two original projects carry different licenses.
+
+- **KI2D’s Radio Panel** — The adapted Radio Panel files retain Sebastián Delmont’s copyright notice and [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/) identifier. See [the radio panel source](src/radio.ts).
+- **Ham2K Band Scope** — The adapted Band Scope and panel themes in [src/scope](src/scope) retain Sebastián Delmont’s [MIT license and copyright notice](LICENSE-scope.txt). The build includes that notice in the extension.
+
+If you build on this work, please keep the original notices and credit Sebastián Delmont (KI2D) and Ham2K for the foundation, and Scott Lithgow (KN3A) for the Icom adaptations.
